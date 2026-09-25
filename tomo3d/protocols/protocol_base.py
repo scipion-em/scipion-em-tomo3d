@@ -24,22 +24,24 @@
 # *
 # **************************************************************************
 import logging
+import sqlite3
 import typing
 from enum import Enum
-from os.path import join
+from os.path import join, exists
 from typing import Union, List
-
 import mrcfile
 import numpy as np
 
+from pwem import getExecStatusDir, appendStreamItem
 from pwem.convert.headers import setMRCSamplingRate
 from pyworkflow.object import Set, Boolean, Pointer
 from pyworkflow.protocol import STEPS_PARALLEL, IntParam
-from pyworkflow.utils import cyanStr, redStr
+from pyworkflow.utils import cyanStr, redStr, yellowStr
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
-from tomo.protocols import ProtTomoBase
 from pwem.protocols import EMProtocol
 from tomo.objects import Tomogram, SetOfTomograms, SetOfTiltSeries, TiltSeries
+from tomo.protocols.protocol_base_streaming_tomo import ProtocolBaseStreamingTomo
+from tomo.utils import writeTomoSidecar
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +49,7 @@ logger = logging.getLogger(__name__)
 IN_TS_SET = 'inputSetOfTiltSeries'
 IN_TOMO_SET = 'inputSetTomograms'
 
-# Outputs
+# Failed outputs
 OUTPUT_TS_FAILED_NAME = "FailedTiltSeries"
 OUTPUT_TOMOS_FAILED_NAME = "FailedTomograms"
 
@@ -67,13 +69,12 @@ class outputTomo3dObjects(Enum):
     tomograms = SetOfTomograms
 
 
-class ProtBaseTomo3d(EMProtocol, ProtTomoBase):
+class ProtBaseTomo3d(EMProtocol, ProtocolBaseStreamingTomo):
     """ Reconstruct tomograms from aligned tilt series using TOMO3D from
     Software from: https://sites.google.com/site/3demimageprocessing/
     Returns the set of tomograms
     """
-    _OUTNAME = outputTomo3dObjects.tomograms.name
-    _possibleOutputs = {_OUTNAME: SetOfTomograms}
+    _possibleOutputs = outputTomo3dObjects
     stepsExecutionMode = STEPS_PARALLEL
 
     # --------------------------- DEFINE param functions --------------------------------------------
@@ -98,45 +99,74 @@ class ProtBaseTomo3d(EMProtocol, ProtTomoBase):
                            'memory enough to load together the number of tomograms specified by Scipion threads.')
 
     # --------------------------- INSERT steps functions --------------------------------------------
+    def _insertAllSteps(self) -> None:
+        inTsSet = self.getInputTsSet()
+        if inTsSet.isStreamOpen():
+            self._insertFunctionStep(self.stepsGeneratorStep,
+                                     prerequisites=[],
+                                     needsGPU=False)
+        else:
+            self._insertNonStreamingSteps()
+
+    def _insertNonStreamingSteps(self):
+        raise NotImplementedError('_insertNonStreamingSteps must be implemented by the child classes.')
+
+    # ----- Hooks for the centralized streaming generator
+    def _getStreamingInputSets(self):
+        raise NotImplementedError('_getStreamingInputSets must be implemented by the child classes.')
+
+    def _getStreamingOutputNames(self) -> str:
+        return self._possibleOutputs.tomograms.name
+
+    # ----- END OF Hooks for the centralized streaming generator
+
     def createOutputStep(self,
                          inPointer: Pointer,
                          inObj: Union[TiltSeries, Tomogram]):
         tsId = inObj.getTsId()
+        logger.info(cyanStr(f'tsId = {tsId} - creating the output...'))
         outTomoFile = self._getOutTomoFile(tsId)
         setMRCSamplingRate(outTomoFile, inObj.getSamplingRate())
+
+        outTomo = Tomogram(tsId=tsId)
+        outTomo.copyInfo(inObj)
+        outTomo.setFileName(outTomoFile)
+        # Set the (dims-based, centered) default origin, matching the previously
+        # working behaviour. copyInfo only carries over the input's origin (e.g. a
+        # tilt-series identity), so without this the tomogram would register with a
+        # wrong/zero origin.
+        outTomo.setOrigin()
+        if getattr(self, DO_EVEN_ODD, Boolean(False)).get():
+            outTomo.setHalfMaps([self._getOutTomoFile(tsId, suffix=EVEN),
+                                 self._getOutTomoFile(tsId, suffix=ODD)])
+
         try:
-            self._registerOutput(inPointer, inObj, outTomoFile)
+
+            self._registerOutput(outTomo, inPointer)
+
+            # Streaming sidecar files
+            execStatusDir = getExecStatusDir(self)
+            if exists(execStatusDir):
+                writeTomoSidecar(execStatusDir, outTomo)
+                appendStreamItem(self, tsId)
         except Exception as e:
             logger.error(redStr(f'tsId = {tsId} -> Unable to register the output with '
                                 f'exception {e}. Skipping... '))
 
     @retry_on_sqlite_lock(log=logger)
-    def _registerOutput(self,
-                        inPointer: Pointer,
-                        inObj: Union[TiltSeries, Tomogram],
-                        outTomoFile: str):
-        tsId = inObj.getTsId()
+    def _registerOutput(self, outTomo: Tomogram, inPointer: Pointer) -> None:
         with self._lock:
             # Set of tomograms
-            outputTomos = self.getOutputSetOfTomograms(inPointer)
-            # Tomograms
-            tomo = Tomogram(tsId=tsId)
-            tomo.copyInfo(inObj)
-            tomo.setFileName(outTomoFile)
-            tomo.setOrigin()
-            if getattr(self, DO_EVEN_ODD, Boolean(False)).get():
-                tomo.setHalfMaps([self._getOutTomoFile(tsId, suffix=EVEN),
-                                  self._getOutTomoFile(tsId, suffix=ODD)])
-            outputTomos.append(tomo)
-            outputTomos.update(tomo)
-            # Data persistence
-            outputTomos.write()
-            self._store(outputTomos)
-            # Close explicitly the outputs (for streaming)
-            for outputName in self._possibleOutputs.keys():
-                output = getattr(self, outputName, None)
-                if output:
-                    output.close()
+            outTomoSet = self.getOutputSetOfTomograms(inPointer)
+            try:
+                # Data persistence
+                outTomoSet.append(outTomo)
+                outTomoSet.update(outTomo)
+                outTomoSet.write()
+                self._store(outTomoSet)
+            except sqlite3.OperationalError as e:
+                self._releaseOutputWriteLock(outTomoSet, outTomo.getTsId())
+                raise e
 
     def closeOutputSetsStep(self, attrib: Union[List[str], str]):
         self._closeOutputSet()
@@ -160,7 +190,12 @@ class ProtBaseTomo3d(EMProtocol, ProtTomoBase):
         if outputSet:
             outputSet.enableAppend()
         else:
-            outputSet = self._createSetOfTomograms()
+            # Use the Set.create factory (NOT the raw constructor): the constructor's
+            # first positional arg is not `filename`, so passing self._getPath() there
+            # leaves _mapperPath EMPTY, and the first append() -> _getMapper() -> load()
+            # then raises "Set.load: mapper path and prefix not set." .create() builds
+            # <runDir>/tomograms.sqlite and sets the mapper path correctly.
+            outputSet = SetOfTomograms.create(self._getPath(), template='tomograms')
             outputSet.copyInfo(inputSet)
             outputSet.setStreamState(Set.STREAM_OPEN)
 
@@ -175,19 +210,22 @@ class ProtBaseTomo3d(EMProtocol, ProtTomoBase):
         """ Create output set for failed TS or tomograms. """
         inputSet = inputPtr.get()
         if inputsAreTs:
-            failedTs = getattr(self, OUTPUT_TS_FAILED_NAME, None)
+            failedTsSet = getattr(self, OUTPUT_TS_FAILED_NAME, None)
 
-            if failedTs:
-                failedTs.enableAppend()
+            if failedTsSet:
+                failedTsSet.enableAppend()
             else:
                 logger.info(cyanStr('Create the set of failed TS'))
-                failedTs = self._createSetOfTiltSeries(suffix='Failed')
-                failedTs.copyInfo(inputSet)
-                failedTs.setStreamState(Set.STREAM_OPEN)
-                self._defineOutputs(**{OUTPUT_TS_FAILED_NAME: failedTs})
-                self._defineSourceRelation(inputPtr, failedTs)
+                failedTsSet = SetOfTiltSeries.create(self._getPath(), template='tiltseries', suffix='Failed')
+                failedTsSet.copyInfo(inputSet)
+                # setStreamState is an in-place setter that returns None; do NOT rebind
+                # failedTsSet to its result (that made the output None and crashed the
+                # failed-item registration path).
+                failedTsSet.setStreamState(Set.STREAM_OPEN)
+                self._defineOutputs(**{OUTPUT_TS_FAILED_NAME: failedTsSet})
+                self._defineSourceRelation(inputPtr, failedTsSet)
 
-            return failedTs
+            return failedTsSet
 
         else:
             failedTomos = getattr(self, OUTPUT_TOMOS_FAILED_NAME, None)
@@ -195,7 +233,7 @@ class ProtBaseTomo3d(EMProtocol, ProtTomoBase):
                 failedTomos.enableAppend()
             else:
                 logger.info(cyanStr('Create the set of failed tomograms'))
-                failedTomos = self._createSetOfTomograms(suffix='Failed')
+                failedTomos = SetOfTomograms.create(self._getPath(), template='tomograms', suffix='Failed')
                 failedTomos.copyInfo(inputSet)
                 failedTomos.setStreamState(Set.STREAM_OPEN)
                 self._defineOutputs(**{OUTPUT_TOMOS_FAILED_NAME: failedTomos})
@@ -206,27 +244,40 @@ class ProtBaseTomo3d(EMProtocol, ProtTomoBase):
     @retry_on_sqlite_lock(log=logger)
     def addToOutFailedSet(self,
                           item: Union[TiltSeries, Tomogram]) -> None:
-        """ Just copy input item to the failed output set. """
+        """ Copy a failed input item into the failed output set."""
         tsId = item.getTsId()
-        logger.info(cyanStr(f'Failed TS ---> {tsId}'))
+        inputsAreTs = isinstance(item, TiltSeries)
+        logger.info(cyanStr(f'Failed item ---> {tsId}'))
         try:
-            inputsAreTs = True if isinstance(item, TiltSeries) else False
             with self._lock:
                 inputSet = self.getInputTsSet(pointer=True) if inputsAreTs else self.getInputTomoSet(pointer=True)
                 output = self.getOutputFailedSet(inputSet, inputsAreTs=inputsAreTs)
-                newItem = item.clone()
-                newItem.copyInfo(item)
-                output.append(newItem)
-
-                if inputsAreTs:
-                    newItem.copyItems(item)
-                    newItem.write()
-
-                output.update(newItem)
-                output.write()
-                self._store(output)
-                # Close explicitly the outputs (for streaming)
-                output.close()
+                # Idempotency guard against the set's own committed rows.
+                if tsId in set(output.getUniqueValues(item.TS_ID_FIELD)):
+                    logger.info(cyanStr(f'tsId = {tsId} -> already in the failed set; skipping.'))
+                    return
+                try:
+                    newItem = item.clone()
+                    output.append(newItem)
+                    if inputsAreTs:
+                        newItem.copyItems(item)
+                        newItem.write()
+                    output.update(newItem)
+                    output.write()
+                    self._store(output)
+                except sqlite3.OperationalError as e:
+                    # Roll back the partial append so the retry is a clean redo.
+                    # rollbackFailedAppend lives on the set (_AppendRollbackMixin), so
+                    # it works whether or not this protocol also inherits
+                    # ProtocolBaseStreamingTomo.
+                    try:
+                        output.rollbackFailedAppend(tsId)
+                    except Exception as rbErr:
+                        logger.error(yellowStr(f'tsId = {tsId} -> rollback of failed append failed: {rbErr}'))
+                    raise e
+        except sqlite3.OperationalError:
+            # Lock/busy: let the @retry_on_sqlite_lock decorator retry the whole op.
+            raise
         except Exception as e:
             logger.error(redStr(f'tsId = {tsId} -> Unable to register the failed output with '
                                 f'exception {e}. Skipping... '))
@@ -241,15 +292,6 @@ class ProtBaseTomo3d(EMProtocol, ProtTomoBase):
     def getInputTomoSet(self, pointer: bool = False) -> Union[Pointer, SetOfTomograms]:
         tomoSetPointer = getattr(self, IN_TOMO_SET)
         return tomoSetPointer if pointer else tomoSetPointer.get()
-
-    def readingOutput(self) -> None:
-        outTomoSet = getattr(self, self._OUTNAME, None)
-        if outTomoSet:
-            for item in outTomoSet:
-                self.itemTsIdReadList.append(item.getTsId())
-            self.info(cyanStr(f'TsIds processed: {self.itemTsIdReadList}'))
-        else:
-            self.info(cyanStr('No elements have been processed yet'))
 
     def rotXTomo(self,
                  tsId: str,
@@ -294,12 +336,12 @@ class ProtBaseTomo3d(EMProtocol, ProtTomoBase):
 
     def _getOutTomoFile(self,
                         tsId: str,
-                        suffix: str='') -> str:
+                        suffix: str = '') -> str:
         return join(self._getTsExtraDir(tsId), f'{tsId}{self._manageSuffix(suffix)}.mrc')
 
     def _getTmpTomoOutFName(self,
                             tsId: str,
-                            suffix: str='') -> str:
+                            suffix: str = '') -> str:
         return join(self._getTsTmpDir(tsId), f'{tsId}{self._manageSuffix(suffix)}.mrc')
 
     @staticmethod
@@ -311,4 +353,3 @@ class ProtBaseTomo3d(EMProtocol, ProtTomoBase):
 
     def _getTsExtraDir(self, tsId: str) -> str:
         return self._getExtraPath(tsId)
-

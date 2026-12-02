@@ -24,9 +24,7 @@
 # *
 # **************************************************************************
 import logging
-import time
 import typing
-from collections import Counter
 
 from pyworkflow.protocol import ProtStreamingBase
 from pyworkflow.utils import Message, cyanStr, makePath, redStr
@@ -152,48 +150,21 @@ class ProtTomo3dProtDenoiseTomogram(ProtBaseTomo3d, ProtStreamingBase):
 
     # --------------------------- INSERT steps functions --------------------------------------------
     def stepsGeneratorStep(self) -> None:
-        closeSetStepDeps = []
-        inTomoSet = self.getInputTomoSet()
-        self.readingOutput()
+        self._runStreaming(self.getInputTomoSet(), self._scheduleTomo)
 
-        while True:
-            with self._lock:
-                inTsIds = set(inTomoSet.getTSIds())
-
-            # In the if statement below, Counter is used because in the tsId comparison the order doesn’t matter
-            # but duplicates do. With a direct comparison, the closing step may not be inserted because of the order:
-            # ['ts_a', 'ts_b'] != ['ts_b', 'ts_a'], but they are the same with Counter.
-            if not inTomoSet.isStreamOpen() and Counter(self.itemTsIdReadList) == Counter(inTsIds):
-                logger.info(cyanStr('Input set closed.\n'))
-                self._insertFunctionStep(self.closeOutputSetsStep,
-                                         self._OUTNAME,
-                                         prerequisites=closeSetStepDeps,
-                                         needsGPU=False)
-                break
-
-            nonProcessedTsIds = inTsIds - set(self.itemTsIdReadList)
-            tomoToProcessDict = {tsId: tomo.clone() for tomo in inTomoSet.iterItems()
-                                 if (tsId := tomo.getTsId()) in nonProcessedTsIds}  # Only not processed tsIds
-            for tsId, tomo in tomoToProcessDict.items():
-                    cInputId = self._insertFunctionStep(self.denoiseTomogramStep, tomo,
-                                                        prerequisites=[],
-                                                        needsGPU=False)
-                    cOutId = self._insertFunctionStep(self.createOutStep, tomo,
-                                                      prerequisites=cInputId,
-                                                      needsGPU=False)
-                    closeSetStepDeps.append(cOutId)
-                    logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
-                    self.itemTsIdReadList.append(tsId)
-
-            time.sleep(10)
-            if inTomoSet.isStreamOpen():
-                with self._lock:
-                    inTomoSet.loadAllProperties()  # refresh status for the streaming
+    def _scheduleTomo(self, tsId: str) -> int:
+        # Only persistable arguments: Continue rebuilds the steps from them
+        denoiseId = self._insertFunctionStep(self.denoiseTomogramStep, tsId,
+                                             prerequisites=[],
+                                             needsGPU=False)
+        return self._insertFunctionStep(self.createOutStep, tsId,
+                                        prerequisites=denoiseId,
+                                        needsGPU=False)
 
     # --------------------------- STEPS functions --------------------------------------------
-    def denoiseTomogramStep(self, tomo: Tomogram):
-        tsId = tomo.getTsId()
+    def denoiseTomogramStep(self, tsId: str):
         try:
+            tomo = self._getInputItem(tsId)
             makePath(self._getTsExtraDir(tsId))
             if self.method.get() == DENOISE_EED:
                 logger.info(cyanStr(f'tsId = {tsId}: denoising by Edge Enhancing Diffusion...'))
@@ -206,13 +177,8 @@ class ProtTomo3dProtDenoiseTomogram(ProtBaseTomo3d, ProtStreamingBase):
             logger.error(redStr(f'tsId = {tsId} -> {self.eedProgram} or {self.bFlowProgram} execution failed'
                                 f' with the exception -> {e}'))
 
-    def createOutStep(self, tomo: Tomogram):
-        tsId = tomo.getTsId()
-        if tsId in self.failedItems:
-            self.addToOutFailedSet(tomo)
-        else:
-            inTomosPointer = self.getInputTomoSet(pointer=True)
-            super().createOutputStep(inTomosPointer, tomo)
+    def _getInputPointer(self):
+        return self.getInputTomoSet(pointer=True)
 
     # --------------------------- INFO functions --------------------------------------------
     def _citations(self):

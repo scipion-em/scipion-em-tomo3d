@@ -24,11 +24,8 @@
 # *
 # *****************************************************************************
 import logging
-import time
-from collections import Counter
 
 from pyworkflow.protocol import ProtStreamingBase
-from tomo.objects import TiltSeries
 from tomo3d.protocols.protocol_base import ProtBaseTomo3d, EVEN, ODD, DO_EVEN_ODD, RAWTLT_EXT, outputTomo3dObjects, \
     IN_TS_SET
 from pyworkflow.utils import makePath, Message, cyanStr, redStr
@@ -169,52 +166,24 @@ class ProtTomo3dReconstrucTomo(ProtBaseTomo3d, ProtStreamingBase):
 
     # --------------------------- INSERT steps functions --------------------------------------------
     def stepsGeneratorStep(self) -> None:
-        closeSetStepDeps = []
-        inTsSet = self.getInputTsSet()
-        self.readingOutput()
+        self._runStreaming(self.getInputTsSet(), self._scheduleTs)
 
-        while True:
-            with self._lock:
-                inTsIds = set(inTsSet.getTSIds())
-
-            # In the if statement below, Counter is used because in the tsId comparison the order doesn’t matter
-            # but duplicates do. With a direct comparison, the closing step may not be inserted because of the order:
-            # ['ts_a', 'ts_b'] != ['ts_b', 'ts_a'], but they are the same with Counter.
-            if not inTsSet.isStreamOpen() and Counter(self.itemTsIdReadList) == Counter(inTsIds):
-                logger.info(cyanStr('Input set closed.\n'))
-                self._insertFunctionStep(self.closeOutputSetsStep,
-                                         self._OUTNAME,
-                                         prerequisites=closeSetStepDeps,
+    def _scheduleTs(self, tsId: str) -> int:
+        # Only persistable arguments: Continue rebuilds the steps from them
+        cInputId = self._insertFunctionStep(self.convertInputStep, tsId,
+                                            prerequisites=[],
+                                            needsGPU=False)
+        recId = self._insertFunctionStep(self.reconstructTomogramStep, tsId,
+                                         prerequisites=cInputId,
                                          needsGPU=False)
-                break
-
-            nonProcessedTsIds = inTsIds - set(self.itemTsIdReadList)
-            tsToProcessDict = {tsId: ts.clone() for ts in inTsSet.iterItems()
-                               if (tsId := ts.getTsId()) in nonProcessedTsIds  # Only not processed tsIds
-                               and ts.getSize() > 0}  # Avoid processing empty TS
-            for tsId, ts in tsToProcessDict.items():
-                cInputId = self._insertFunctionStep(self.convertInputStep, ts,
-                                                    prerequisites=[],
-                                                    needsGPU=False)
-                recId = self._insertFunctionStep(self.reconstructTomogramStep, tsId,
-                                                 prerequisites=cInputId,
-                                                 needsGPU=False)
-                cOutId = self._insertFunctionStep(self.createOutStep, ts,
-                                                  prerequisites=recId,
-                                                  needsGPU=False)
-                closeSetStepDeps.append(cOutId)
-                logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
-                self.itemTsIdReadList.append(tsId)
-
-            time.sleep(10)
-            if inTsSet.isStreamOpen():
-                with self._lock:
-                    inTsSet.loadAllProperties()  # refresh status for the streaming
+        return self._insertFunctionStep(self.createOutStep, tsId,
+                                        prerequisites=recId,
+                                        needsGPU=False)
 
     # --------------------------- STEPS functions --------------------------------------------
-    def convertInputStep(self, ts: TiltSeries):
-        tsId = ts.getTsId()
+    def convertInputStep(self, tsId: str):
         try:
+            ts = self._getInputItem(tsId)
             logger.info(cyanStr(f'tsId = {tsId}: converting the inputs...'))
             makePath(self.getWorkingDirName(tsId), self._getTsExtraDir(tsId))
             tsTmpFile = self.getTsTmpFile(tsId)
@@ -263,13 +232,8 @@ class ProtTomo3dReconstrucTomo(ProtBaseTomo3d, ProtStreamingBase):
                 logger.error(redStr(f'tsId = {tsId} -> {self.program} execution failed'
                                     f' with the exception -> {e}'))
 
-    def createOutStep(self, ts: TiltSeries):
-        tsId = ts.getTsId()
-        if tsId in self.failedItems:
-            self.addToOutFailedSet(ts)
-        else:
-            inTsPointer = self.getInputTsSet(pointer=True)
-            super().createOutputStep(inTsPointer, ts)
+    def _getInputPointer(self):
+        return self.getInputTsSet(pointer=True)
 
     # --------------------------- INFO functions --------------------------------------------
     def _validate(self):

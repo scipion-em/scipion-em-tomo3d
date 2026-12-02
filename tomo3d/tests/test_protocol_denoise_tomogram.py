@@ -33,6 +33,9 @@ from tomo3d.protocols.protocol_base import outputTomo3dObjects
 from tomo3d.protocols.protocol_denoise_tomogram import ProtTomo3dProtDenoiseTomogram, DENOISE_EED, \
     DENOISE_BF
 from tomo.protocols.protocol_import_tomograms import ProtImportTomograms, OUTPUT_NAME
+from tomo.objects import SetOfTomograms, Tomogram
+from tomo3d.protocols.protocol_base import OUTPUT_TOMOS_FAILED_NAME
+from tomo3d.tests.streaming_contract import Tomo3dStreamingContract
 
 
 class TestTomoDenoising(TestBaseCentralizedLayer):
@@ -101,3 +104,21 @@ class TestTomoDenoising(TestBaseCentralizedLayer):
                             expectedSRate=self.bin4SRate,
                             expectedDimensions=expectedDimensionsDict,
                             isHeterogeneousSet=True)
+
+
+class TestTomo3dDenoiseStreaming(Tomo3dStreamingContract):
+    """Streaming contracts of the denoising, without running tomo3d."""
+    PROTOCOL = ProtTomo3dProtDenoiseTomogram
+    FAILED_OUTPUT = OUTPUT_TOMOS_FAILED_NAME
+    STEP_NAMES = ('denoiseTomogramStep', 'createOutStep')
+    PROGRAM_STEP = 'denoiseTomogramStep'
+
+    def _setInput(self, prot, tsIds, closed):
+        prot.inputSetTomograms.copy(self._volumeSet('input', SetOfTomograms, Tomogram,
+                                                    {tsId: (4, 16, 16) for tsId in tsIds}, closed=closed))
+
+    def _appendInput(self, tsIds):
+        self._appendVolumes('input', {tsId: (4, 16, 16) for tsId in tsIds})
+
+    def _getInput(self, prot):
+        return prot.getInputTomoSet()

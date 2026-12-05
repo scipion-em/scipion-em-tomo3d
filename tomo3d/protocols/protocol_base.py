@@ -24,6 +24,7 @@
 # *
 # **************************************************************************
 import logging
+import time
 import typing
 from enum import Enum
 from os.path import join
@@ -38,6 +39,7 @@ from pyworkflow.protocol import STEPS_PARALLEL, IntParam
 from pyworkflow.utils import cyanStr, redStr
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
 from tomo.protocols import ProtTomoBase
+from tomo.protocols.protocol_streaming_base import TomoStreamingBase, TsInputCursor
 from pwem.protocols import EMProtocol
 from tomo.objects import Tomogram, SetOfTomograms, SetOfTiltSeries, TiltSeries
 
@@ -67,7 +69,7 @@ class outputTomo3dObjects(Enum):
     tomograms = SetOfTomograms
 
 
-class ProtBaseTomo3d(EMProtocol, ProtTomoBase):
+class ProtBaseTomo3d(EMProtocol, ProtTomoBase, TomoStreamingBase):
     """ Reconstruct tomograms from aligned tilt series using TOMO3D from
     Software from: https://sites.google.com/site/3demimageprocessing/
     Returns the set of tomograms
@@ -98,6 +100,64 @@ class ProtBaseTomo3d(EMProtocol, ProtTomoBase):
                            'memory enough to load together the number of tomograms specified by Scipion threads.')
 
     # --------------------------- INSERT steps functions --------------------------------------------
+    def _runStreaming(self, inSet: Set, scheduleItem: typing.Callable[[str], int]) -> None:
+        """ Schedule the steps of every input item as it arrives, with scheduleItem(tsId) returning the id of
+        its last step, and close the outputs once the input is complete. """
+        closeSetStepDeps = []
+        self.readingOutput()
+
+        cursor = TsInputCursor()
+        while True:
+            if self._streamingMustStop():
+                logger.info(redStr('The run is over, no more items will be processed.'))
+                break
+            # Read before discovering: once the producer is closed, this poll sees everything it holds
+            inputClosed = not inSet.isStreamOpen()
+            with self._lock:
+                self._refreshEmptyPendingTs(inSet, cursor)
+                # Closed and complete: everything the producer declares has been seen
+                inputComplete = self._discoverTs(inSet, cursor, set(self.itemTsIdReadList), inputClosed)
+
+            # A tilt series is pending until it has tilt images
+            for tsId in sorted(tsId for tsId, (_, size) in cursor.pending.items() if size > 0):
+                del cursor.pending[tsId]
+                closeSetStepDeps.append(scheduleItem(tsId))
+                logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
+                self.itemTsIdReadList.append(tsId)
+
+            if inputComplete:
+                # What is left has nothing to process
+                if cursor.pending:
+                    logger.info(cyanStr(f'Items without images: {sorted(cursor.pending)}'))
+                logger.info(cyanStr('Input set closed.\n'))
+                self._insertFunctionStep(self.closeOutputSetsStep,
+                                         self._OUTNAME,
+                                         prerequisites=closeSetStepDeps,
+                                         needsGPU=False)
+                break
+
+            time.sleep(10)
+            if inSet.isStreamOpen():
+                with self._lock:
+                    inSet.loadAllProperties()  # refresh status for the streaming
+
+    def createOutStep(self, tsId: str):
+        if tsId in self._getPublishedTsIds():
+            # Published by a previous execution of this step, e.g. before a Continue: nothing is written again
+            logger.info(cyanStr(f'tsId = {tsId} -> already in the outputs, skipping.'))
+            return
+        inObj = self._getInputItem(tsId)
+        if tsId not in self.failedItems:
+            try:
+                outTomoFile = self._getOutTomoFile(tsId)
+                setMRCSamplingRate(outTomoFile, inObj.getSamplingRate())
+                self._registerOutput(self._getInputPointer(), inObj, outTomoFile)
+                return
+            except Exception as e:
+                # One item failing must not take the whole run down, nor vanish from the outputs
+                logger.error(redStr(f'tsId = {tsId} -> Unable to register the output with exception {e}.'))
+        self.addToOutFailedSet(inObj)
+
     def createOutputStep(self,
                          inPointer: Pointer,
                          inObj: Union[TiltSeries, Tomogram]):
@@ -212,6 +272,10 @@ class ProtBaseTomo3d(EMProtocol, ProtTomoBase):
         try:
             inputsAreTs = True if isinstance(item, TiltSeries) else False
             with self._lock:
+                failedName = OUTPUT_TS_FAILED_NAME if inputsAreTs else OUTPUT_TOMOS_FAILED_NAME
+                failed = getattr(self, failedName, None)
+                if failed and tsId in failed.getTSIds():
+                    return  # Already registered by a previous execution of the step
                 inputSet = self.getInputTsSet(pointer=True) if inputsAreTs else self.getInputTomoSet(pointer=True)
                 output = self.getOutputFailedSet(inputSet, inputsAreTs=inputsAreTs)
                 newItem = item.clone()
@@ -243,13 +307,39 @@ class ProtBaseTomo3d(EMProtocol, ProtTomoBase):
         return tomoSetPointer if pointer else tomoSetPointer.get()
 
     def readingOutput(self) -> None:
-        outTomoSet = getattr(self, self._OUTNAME, None)
-        if outTomoSet:
-            for item in outTomoSet:
-                self.itemTsIdReadList.append(item.getTsId())
+        """ What is already in the outputs is done: Continue does not process it again.
+
+        What failed before is not done: Continue processes it again. The failed outputs are dropped here and
+        made again with whatever fails this time, so they never list an item processed well since. """
+        # Once per execution: what fails in this one stays listed
+        for outputName in (OUTPUT_TS_FAILED_NAME, OUTPUT_TOMOS_FAILED_NAME):
+            failedSet = getattr(self, outputName, None)
+            if failedSet is not None and not getattr(self, '_failedOutputsDropped', False):
+                self.info(cyanStr(f'{outputName}: processing again what failed before'))
+                self.deleteOutput(failedSet)
+        self._failedOutputsDropped = True
+        self.itemTsIdReadList.extend(sorted(self._getPublishedTsIds()))
+        if self.itemTsIdReadList:
             self.info(cyanStr(f'TsIds processed: {self.itemTsIdReadList}'))
         else:
             self.info(cyanStr('No elements have been processed yet'))
+
+    def _getPublishedTsIds(self) -> set:
+        tsIds = set()
+        for outputName in (self._OUTNAME, OUTPUT_TS_FAILED_NAME, OUTPUT_TOMOS_FAILED_NAME):
+            output = getattr(self, outputName, None)
+            if output:
+                tsIds.update(output.getTSIds())
+        return tsIds
+
+    def _getInputPointer(self) -> Pointer:
+        """ The pointer to the Set whose items the protocol processes. """
+        raise NotImplementedError
+
+    def _getInputItem(self, tsId: str) -> Union[TiltSeries, Tomogram]:
+        """ The input item of tsId: steps receive tsIds, which Continue can store and give back. """
+        with self._lock:
+            return self._getInputPointer().get().getItem('_tsId', tsId).clone()
 
     def rotXTomo(self,
                  tsId: str,

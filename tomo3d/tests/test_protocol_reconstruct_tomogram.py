@@ -35,6 +35,8 @@ from tomo.tests.test_base_centralized_layer import TestBaseCentralizedLayer
 from tomo3d.protocols.protocol_base import outputTomo3dObjects
 from tomo3d.protocols.protocol_reconstruct_tomogram import ProtTomo3dReconstrucTomo, WBP, SIRT
 from tomo.protocols.protocol_ts_import import ProtImportTs
+from tomo3d.protocols.protocol_base import OUTPUT_TS_FAILED_NAME
+from tomo3d.tests.streaming_contract import Tomo3dStreamingContract
 
 TS_03 = 'TS_03'
 TS_54 = 'TS_54'
@@ -162,3 +164,29 @@ class TestTomogramRec(TestBaseCentralizedLayer):
                             expectedSRate=self.bin4SRate,
                             expectedDimensions=self.tomoDimsThk300)
 
+
+class TestTomo3dReconstructStreaming(Tomo3dStreamingContract):
+    """Streaming contracts of the reconstruction, without running tomo3d."""
+    PROTOCOL = ProtTomo3dReconstrucTomo
+    FAILED_OUTPUT = OUTPUT_TS_FAILED_NAME
+    STEP_NAMES = ('convertInputStep', 'reconstructTomogramStep', 'createOutStep')
+    PROGRAM_STEP = 'reconstructTomogramStep'
+
+    def _setInput(self, prot, tsIds, closed, tilts=3):
+        prot.inputSetOfTiltSeries.copy(self._tsSet('input', {tsId: tilts for tsId in tsIds}, aligned=True,
+                                                   closed=closed))
+
+    def _appendInput(self, tsIds):
+        self._appendTs('input', {tsId: 3 for tsId in tsIds})
+
+    def _getInput(self, prot):
+        return prot.getInputTsSet()
+
+    def testAnEmptyTiltSeriesDoesNotKeepTheRunPolling(self):
+        prot = self._newProtocol(['TS_01'])
+        self._appendTs('input', {'TS_02': 0})
+
+        scheduled, closed = self._runTomo3dGenerator(prot)
+
+        self.assertEqual(scheduled, ['TS_01'])
+        self.assertTrue(closed, "The input is closed and nothing else can be processed: the outputs must be closed.")
